@@ -7,24 +7,48 @@
     resolves their delegated and application (role) Microsoft Graph permissions,
     and outputs a styled HTML report with their last reported sign-in activity.
 
-    Last activity uses the Microsoft Graph beta reports/servicePrincipalSignInActivities
-    endpoint, matched by app (client) ID, across delegated and app-only client/resource
-    flows in the current tenant. It can include failed or incomplete sign-ins and is
-    not proof of successful authentication. Activity in other tenants is not included.
-    The preview API is subject to change and is not supported for production use.
+    Last Activity is the latest timestamp from the service principal summary or
+    the current tenant's retained sign-in logs, including failed or incomplete
+    attempts. Each log category shows the UTC date and outcome of its latest
+    attempt (error code 0 means success; a missing status is unknown).
+    Both sources use a 30-day window. Graph requests one event per app and category.
+    Log Analytics runs one aggregate KQL query per exported table for all apps.
+    Microsoft and other service principal events share the Service principal column.
+    The console shows progress, elapsed time per sign-in query and total time
+    per registration in milliseconds.
+    It matches both clients and target APIs. Managed identities have no registration
+    row of their own, but their sign-ins to registered resources count for those APIs.
+    The summary may predate the log window. Other tenants and archives aren't queried.
+    Both Graph beta APIs are subject to change and not supported for production use.
     See https://learn.microsoft.com/graph/api/resources/serviceprincipalsigninactivity?view=graph-rest-beta
+    and https://learn.microsoft.com/graph/api/signin-list?view=graph-rest-beta
 
-    Activity reporting requires Microsoft Entra ID P1 or P2 and consent for
+    Both modes use Graph for registrations, permissions and the activity summary.
+    Graph activity reporting requires Microsoft Entra ID P1 or P2 and consent for
     AuditLog.Read.All (delegated or application, depending on authentication).
     Delegated callers also need a supported role such as Reports Reader.
-    If activity retrieval fails, a warning is emitted and the column shows
-    "Unavailable". Missing timestamps show "No activity reported", not "Never used".
+    Incomplete coverage is flagged in the report. Available evidence is still shown;
+    missing timestamps are not proof that an application was never used.
 
 .PARAMETER OutputPath
     Path for the generated HTML file. Defaults to AppRegistrationReport.html in the current directory.
 
 .PARAMETER TenantId
     Optional tenant ID. If omitted, the interactive login determines the tenant.
+
+.PARAMETER SignInSource
+    Graph (default) queries /beta/auditLogs/signIns. LogAnalytics uses the
+    Az.Accounts and Az.OperationalInsights modules in a separate PowerShell
+    process to avoid Graph/Az dependency conflicts. The script signs in to
+    Azure with the selected AuthMethod; no prior Connect-AzAccount is needed.
+    The identity needs workspace query access
+    (for example, Log Analytics Reader). Interactive users may be prompted twice.
+
+.PARAMETER WorkspaceId
+    Log Analytics workspace (customer) GUID. Required for LogAnalytics only.
+    Use a workspace receiving only this tenant's Entra logs: the Microsoft
+    service principal table has no AADTenantId field. Only ingested events
+    are available; enabling export does not backfill previous sign-ins.
 
 .PARAMETER AuthMethod
     Authentication method to use. Valid values:
@@ -48,6 +72,10 @@
 .EXAMPLE
     .\Get-AppRegistrationReport.ps1
     Interactive browser login.
+
+.EXAMPLE
+    .\Get-AppRegistrationReport.ps1 -SignInSource LogAnalytics -WorkspaceId "11111111-2222-3333-4444-555555555555"
+    Query exported sign-ins instead of the Graph sign-in log endpoint.
 
 .EXAMPLE
     .\Get-AppRegistrationReport.ps1 -AuthMethod DeviceCode -TenantId "contoso.onmicrosoft.com"
@@ -74,14 +102,26 @@ param(
     [string]$AuthMethod = "Interactive",
     [string]$ClientId,
     [SecureString]$ClientSecret,
-    [string]$CertificateThumbprint
+    [string]$CertificateThumbprint,
+    [ValidateSet("Graph", "LogAnalytics")]
+    [string]$SignInSource = "Graph",
+    [guid]$WorkspaceId
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-# ── 1. Ensure the Microsoft.Graph module is available ──────────────────────
+# ── 1. Ensure the required modules are available ──────────────────────────
 $requiredModules = @("Microsoft.Graph.Authentication", "Microsoft.Graph.Applications")
+$useWorkspace = $SignInSource -eq "LogAnalytics"
+if ($useWorkspace) {
+    if (-not $WorkspaceId -or $WorkspaceId -eq [guid]::Empty) {
+        throw "WorkspaceId is required for LogAnalytics. Use the workspace (customer) GUID."
+    }
+    $requiredModules += "Az.Accounts", "Az.OperationalInsights"
+} elseif ($PSBoundParameters.ContainsKey("WorkspaceId")) {
+    throw "WorkspaceId requires -SignInSource LogAnalytics."
+}
 foreach ($mod in $requiredModules) {
     if (-not (Get-Module -ListAvailable -Name $mod)) {
         Write-Host "Installing module $mod ..." -ForegroundColor Yellow
@@ -162,33 +202,262 @@ $apps = @(Get-MgApplication -All -Property Id, AppId, DisplayName, RequiredResou
 
 Write-Host "Found $($apps.Count) app registrations." -ForegroundColor Green
 
-Write-Host "Retrieving last sign-in activity..." -ForegroundColor Cyan
-$lastActivityByAppId = @{}
-$activityAvailable = $true
-$activityUri = "https://graph.microsoft.com/beta/reports/servicePrincipalSignInActivities"
-while ($activityUri) {
-    try {
-        $activityPage = Invoke-MgGraphRequest -Method GET -Uri $activityUri -OutputType Hashtable
-    } catch {
-        Write-Warning "Last activity could not be retrieved. Check AuditLog.Read.All consent, the caller's reporting role, and Entra ID P1/P2 licensing. All last activity values will be Unavailable. $($_.Exception.Message)"
-        $activityAvailable = $false
-        $lastActivityByAppId.Clear()
-        break
-    }
+function Get-ActivityPage {
+    param([string]$Uri)
 
-    foreach ($activity in $activityPage["value"]) {
-        $lastSignIn = $activity["lastSignInActivity"]
-        if ($activity["appId"] -and $lastSignIn -and $lastSignIn["lastSignInDateTime"]) {
-            $lastActivityByAppId[$activity["appId"]] = ([DateTimeOffset]$lastSignIn["lastSignInDateTime"]).UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss 'UTC'")
+    $page = Invoke-MgGraphRequest -Method GET -Uri $Uri -OutputType Hashtable
+    if ($null -eq $page -or $null -eq $page["value"]) {
+        throw "Graph returned no results collection."
+    }
+    $page
+}
+
+function Get-SignInOutcome {
+    param([string]$Result)
+
+    if ($Result -in "0", "Success") { return "Success" }
+    if ($Result -in "Failure", "Failed" -or $Result -match '^[1-9]\d*$') { return "Failed" }
+    "Unknown"
+}
+
+function Get-LatestGraphSignIn {
+    param([string]$Filter, [string]$Category)
+
+    $uri = "https://graph.microsoft.com/beta/auditLogs/signIns?`$filter=$([Uri]::EscapeDataString($Filter))&`$orderby=createdDateTime%20desc&`$top=1"
+    Write-Host "  $Category... " -NoNewline
+    $queryTimer = [System.Diagnostics.Stopwatch]::StartNew()
+    try {
+        $page = Get-ActivityPage -Uri $uri
+    } finally {
+        $queryTimer.Stop()
+        Write-Host "$($queryTimer.ElapsedMilliseconds) ms"
+    }
+    if (-not $page["value"].Count) { return }
+    $event = $page["value"][0]
+    if (-not $event["createdDateTime"]) { throw "Sign-in has no timestamp." }
+    $code = if ($event["status"]) { $event["status"]["errorCode"] }
+    @{ Time = [DateTimeOffset]$event["createdDateTime"]; Outcome = Get-SignInOutcome $code }
+}
+
+function Get-AzureLoginParameters {
+    param([guid]$DirectoryId)
+
+    $azParams = @{ Tenant = $DirectoryId.ToString(); Scope = "Process"; SkipContextPopulation = $true }
+    switch ($AuthMethod) {
+        "DeviceCode" { $azParams.UseDeviceAuthentication = $true }
+        "ClientSecret" {
+            $azParams.ServicePrincipal = $true
+            $azParams.Credential = $credential
+        }
+        "Certificate" {
+            $azParams.ServicePrincipal = $true
+            $azParams.ApplicationId = $ClientId
+            $azParams.CertificateThumbprint = $CertificateThumbprint
+        }
+        "ManagedIdentity" {
+            $azParams.Identity = $true
+            if ($ClientId) { $azParams.AccountId = $ClientId }
         }
     }
-    $activityUri = $activityPage["@odata.nextLink"]
+    $azParams
+}
+
+function New-WorkspaceQuery {
+    param([string]$Table, [guid]$DirectoryId)
+
+    # The Microsoft service principal table has ResultSignature but no ResultType
+    # or AADTenantId. TenantId in these tables is the workspace ID.
+    @"
+$Table
+| where TimeGenerated between (datetime($logStartUtc) .. datetime($logEndUtc))
+| where column_ifexists("AADTenantId", "$DirectoryId") =~ "$DirectoryId"
+| where "$Table" != "SigninLogs" or column_ifexists("IsInteractive", true)
+| project EventTime = coalesce(CreatedDateTime, TimeGenerated),
+          Result = coalesce(column_ifexists("ResultType", ""), ResultSignature),
+          AppId, ServicePrincipalId, ResourceIdentity, ResourceServicePrincipalId,
+          TargetId = column_ifexists("ResourceId", "")
+| where EventTime between (datetime($logStartUtc) .. datetime($logEndUtc))
+| summarize arg_max(EventTime, Result) by AppId, ServicePrincipalId, ResourceIdentity, ResourceServicePrincipalId, TargetId
+| mv-expand MatchId = pack_array(AppId, ServicePrincipalId, ResourceIdentity, ResourceServicePrincipalId, TargetId) to typeof(string)
+| where isnotempty(MatchId)
+| summarize arg_max(EventTime, Result) by MatchId
+| project MatchId, SignInUtc = strcat(format_datetime(EventTime, 'yyyy-MM-dd HH:mm:ss.fffffff'), 'Z'), Result
+"@
+}
+
+# A thread job would still share Graph's Azure.Core assembly. Keep Az and its
+# profile in one child process for the entire set of workspace queries.
+$workspaceWorker = {
+    param($AzParams, $WorkspaceId, $Queries)
+
+    $ErrorActionPreference = "Stop"
+    $azProfile = Connect-AzAccount @AzParams
+    if (-not $azProfile) { throw "Azure sign-in returned no profile. Retry with -AuthMethod DeviceCode for interactive access." }
+    foreach ($table in $Queries.Keys) {
+        Write-Host "Querying $table... " -NoNewline
+        $timer = [System.Diagnostics.Stopwatch]::StartNew()
+        try {
+            $response = Invoke-AzOperationalInsightsQuery -WorkspaceId $WorkspaceId -Query $Queries[$table] -DefaultProfile $azProfile
+            if ($response.Error) { throw "$($response.Error.Code): $($response.Error.Message)" }
+            if ($null -eq $response.Results) { throw "No results collection returned." }
+            [PSCustomObject]@{ Table = $table; Rows = @($response.Results); Failure = $null }
+        } catch {
+            [PSCustomObject]@{ Table = $table; Rows = @(); Failure = $_.Exception.Message }
+        } finally {
+            $timer.Stop()
+            Write-Host "$($timer.ElapsedMilliseconds) ms"
+        }
+    }
+}
+
+$incompleteSources = [System.Collections.Generic.List[string]]::new()
+$summaryByAppId = @{}
+$principalByAppId = @{}
+$workspaceSignIns = @{}
+$incompleteCategories = @{}
+$logEnd = [DateTime]::UtcNow
+$logStartUtc = $logEnd.AddDays(-30).ToString("s") + "Z"
+$logEndUtc = $logEnd.ToString("s") + "Z"
+$categories = [ordered]@{
+    interactiveUser    = "Interactive user"
+    nonInteractiveUser = "Non-interactive user"
+    servicePrincipal   = "Service principal"
+    managedIdentity    = "Managed identity"
+}
+
+if ($apps.Count) {
+    Write-Host "Retrieving service principal activity summary..." -ForegroundColor Cyan
+    $summaryUri = "https://graph.microsoft.com/beta/reports/servicePrincipalSignInActivities"
+    try {
+        while ($summaryUri) {
+            $page = Get-ActivityPage -Uri $summaryUri
+            foreach ($activity in $page["value"]) {
+                $id = $activity["appId"]
+                $lastSignIn = $activity["lastSignInActivity"]
+                if ($id -and $lastSignIn -and $lastSignIn["lastSignInDateTime"]) {
+                    $time = [DateTimeOffset]$lastSignIn["lastSignInDateTime"]
+                    if ($time -gt $summaryByAppId[$id]) { $summaryByAppId[$id] = $time }
+                }
+            }
+            $summaryUri = $page["@odata.nextLink"]
+        }
+    } catch {
+        $incompleteSources.Add("Activity summary")
+        Write-Warning "Incomplete activity summary. $($_.Exception.Message)"
+    }
+
+    # Object IDs in sign-in logs refer to service principals, not registration objects.
+    try {
+        Get-MgServicePrincipal -All -Property Id, AppId | ForEach-Object {
+            if ($_.AppId) { $principalByAppId[$_.AppId] = $_.Id }
+        }
+    } catch {
+        $incompleteSources.Add("Service principal mapping")
+        Write-Warning "Service principal mapping incomplete; using available app IDs. $($_.Exception.Message)"
+    }
+
+    if ($useWorkspace) {
+        $tables = [ordered]@{
+            SigninLogs                          = "interactiveUser"
+            AADNonInteractiveUserSignInLogs     = "nonInteractiveUser"
+            AADServicePrincipalSignInLogs       = "servicePrincipal"
+            MicrosoftServicePrincipalSignInLogs = "servicePrincipal"
+            AADManagedIdentitySignInLogs        = "managedIdentity"
+        }
+        $appByIdentifier = @{}
+        foreach ($app in $apps) {
+            $appByIdentifier[$app.AppId] = $app.AppId
+            $principalId = $principalByAppId[$app.AppId]
+            if ($principalId) { $appByIdentifier[$principalId] = $app.AppId }
+        }
+
+        try {
+            $directoryId = [guid](Get-MgContext).TenantId
+            $azParams = Get-AzureLoginParameters -DirectoryId $directoryId
+            $queriesByTable = [ordered]@{}
+            foreach ($table in $tables.Keys) {
+                $queriesByTable[$table] = New-WorkspaceQuery -Table $table -DirectoryId $directoryId
+            }
+            Write-Host "Connecting to Azure in a separate PowerShell process ($AuthMethod)..." -ForegroundColor Cyan
+            $job = Start-Job -ScriptBlock $workspaceWorker -ArgumentList $azParams, $WorkspaceId, $queriesByTable
+            $results = Receive-Job -Job $job -Wait -AutoRemoveJob -ErrorAction Stop
+        } catch {
+            Disconnect-MgGraph | Out-Null
+            throw
+        }
+        foreach ($result in $results) {
+            $table = $result.Table
+            $type = $tables[$table]
+            try {
+                if ($result.Failure) { throw $result.Failure }
+                foreach ($row in $result.Rows) {
+                    $matchedApp = $appByIdentifier[$row.MatchId]
+                    if ($matchedApp) {
+                        $key = "$matchedApp/$type"
+                        $time = [DateTimeOffset]$row.SignInUtc
+                        if (-not $workspaceSignIns[$key] -or $time -gt $workspaceSignIns[$key].Time) {
+                            $workspaceSignIns[$key] = @{ Time = $time; Outcome = Get-SignInOutcome $row.Result }
+                        }
+                    }
+                }
+            } catch {
+                $incompleteSources.Add($table)
+                $incompleteCategories[$type] = $true
+                Write-Warning "Incomplete Log Analytics data for ${table}: $($_.Exception.Message)"
+            }
+        }
+    }
 }
 
 # ── 5. Build report data ──────────────────────────────────────────────────
 $reportRows = [System.Collections.Generic.List[PSObject]]::new()
+$mappingIncomplete = $incompleteSources.Contains("Service principal mapping")
+if ($useWorkspace -and $apps.Count) {
+    Write-Host "Bypassing Graph sign-in log queries; mapping Log Analytics results to $($apps.Count) app registrations..." -ForegroundColor Cyan
+    $mappingTimer = [System.Diagnostics.Stopwatch]::StartNew()
+}
 
 foreach ($app in $apps) {
+    $appTimer = [System.Diagnostics.Stopwatch]::StartNew()
+    $appId = $app.AppId
+    if (-not $useWorkspace) {
+        $principalId = $principalByAppId[$appId]
+        $appFilter = "appId eq '$appId' or resourceId eq '$appId'"
+        if ($principalId) {
+            $appFilter += " or servicePrincipalId eq '$principalId' or resourceServicePrincipalId eq '$principalId'"
+        }
+    }
+
+    $progressLabel = "[$($reportRows.Count + 1)/$($apps.Count)] $($app.DisplayName) ($appId)"
+    if (-not $useWorkspace) {
+        Write-Host "$progressLabel - checking sign-ins..." -ForegroundColor Cyan
+    }
+    $latest = $summaryByAppId[$appId]
+    $signIns = @{}
+    $logsIncomplete = $mappingIncomplete -or $incompleteCategories.Count
+    foreach ($type in $categories.Keys) {
+        $category = $categories[$type]
+        try {
+            if ($useWorkspace) {
+                $signIn = $workspaceSignIns["$appId/$type"]
+            } else {
+                $filter = "($appFilter) and createdDateTime ge $logStartUtc and createdDateTime le $logEndUtc and signInEventTypes/any(t: t eq '$type')"
+                $signIn = Get-LatestGraphSignIn -Filter $filter -Category $category
+            }
+            if (-not $signIn) {
+                $signIns[$type] = if ($mappingIncomplete -or $incompleteCategories[$type]) { "Unavailable" } else { "None reported" }
+                continue
+            }
+            $time = $signIn.Time
+            if ($time -gt $latest) { $latest = $time }
+            $signIns[$type] = $time.UtcDateTime.ToString("yyyy-MM-dd") + " ($($signIn.Outcome))"
+        } catch {
+            $signIns[$type] = "Unavailable"
+            $logsIncomplete = $true
+            if (-not $incompleteSources.Contains($category)) { $incompleteSources.Add($category) }
+            Write-Warning "Incomplete $category sign-ins for $appId. $($_.Exception.Message)"
+        }
+    }
     # Filter to Microsoft Graph resource access entries only
     $graphAccess = $app.RequiredResourceAccess | Where-Object { $_.ResourceAppId -eq $graphAppId }
 
@@ -221,12 +490,23 @@ foreach ($app in $apps) {
         AppId              = $app.AppId
         SignInAudience     = $app.SignInAudience
         Created            = if ($app.CreatedDateTime) { $app.CreatedDateTime.ToString("yyyy-MM-dd") } else { "N/A" }
-        LastActivity       = if (-not $activityAvailable) { "Unavailable" } elseif ($lastActivityByAppId.ContainsKey($app.AppId)) { $lastActivityByAppId[$app.AppId] } else { "No activity reported" }
+        LastActivity       = if ($latest) {
+            $latest.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss 'UTC'")
+        } elseif ($logsIncomplete -or $incompleteSources.Contains("Activity summary")) { "Unavailable" } else { "No activity reported" }
+        SignIns            = $signIns
         DelegatedPerms     = ($delegated | Sort-Object) -join ", "
         ApplicationPerms   = ($appRoles  | Sort-Object) -join ", "
         DelegatedCount     = $delegated.Count
         ApplicationCount   = $appRoles.Count
     })
+    $appTimer.Stop()
+    if (-not $useWorkspace) {
+        Write-Host "$progressLabel - total: $($appTimer.ElapsedMilliseconds) ms" -ForegroundColor Cyan
+    }
+}
+if ($useWorkspace -and $apps.Count) {
+    $mappingTimer.Stop()
+    Write-Host "Mapped Log Analytics results in $($mappingTimer.ElapsedMilliseconds) ms." -ForegroundColor Cyan
 }
 
 $reportRows = @($reportRows | Sort-Object DisplayName)
@@ -235,6 +515,10 @@ $reportRows = @($reportRows | Sort-Object DisplayName)
 $totalApps       = $reportRows.Count
 $appsWithAppPerms = @($reportRows | Where-Object { $_.ApplicationCount -gt 0 }).Count
 $timestamp        = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
+$sourceLabel = if ($useWorkspace) { "Azure Log Analytics (exported events only)" } else { "Microsoft Graph" }
+$coverageWarning = if ($incompleteSources.Count) {
+    "<p class='subtitle'><strong>Incomplete coverage: $($incompleteSources -join ', ').</strong> Dates reflect available evidence only and may be older than the latest sign-in.</p>"
+}
 
 $html = @"
 <!DOCTYPE html>
@@ -315,9 +599,10 @@ $html = @"
 
 <h1>&#x1F4CB; App Registration &ndash; Graph Permissions Report</h1>
 <p class="subtitle">Generated $timestamp</p>
-<p class="subtitle">Last activity (UTC): latest sign-in activity reported in this tenant across delegated and app-only client/resource flows.
-Uses a Microsoft Graph beta API; may include failed or incomplete sign-ins, not just successful authentication.
-No activity reported does not mean never used. Unavailable means activity could not be retrieved.</p>
+<p class="subtitle">Last Activity combines the Graph beta summary and sign-in logs for clients and target APIs in this tenant, including failed or incomplete attempts.
+Each sign-in column shows the latest attempt's UTC date and outcome from $sourceLabel ($logStartUtc to $logEndUtc).
+Unknown means the outcome was missing or unrecognized. None reported does not mean never used.</p>
+$coverageWarning
 
 <div class="summary">
     <div class="card"><div class="number">$totalApps</div><div class="label">Total App Registrations</div></div>
@@ -336,8 +621,12 @@ No activity reported does not mean never used. Unavailable means activity could 
     <th onclick="sortTable(2)">Audience <span class="sort-arrow">&#x25B2;&#x25BC;</span></th>
     <th onclick="sortTable(3)">Created <span class="sort-arrow">&#x25B2;&#x25BC;</span></th>
     <th onclick="sortTable(4)">Last Activity (UTC) <span class="sort-arrow">&#x25B2;&#x25BC;</span></th>
-    <th onclick="sortTable(5)">Delegated Permissions <span class="sort-arrow">&#x25B2;&#x25BC;</span></th>
-    <th onclick="sortTable(6)">Application Permissions <span class="sort-arrow">&#x25B2;&#x25BC;</span></th>
+    <th onclick="sortTable(5)">Interactive user <span class="sort-arrow">&#x25B2;&#x25BC;</span></th>
+    <th onclick="sortTable(6)">Non-interactive user <span class="sort-arrow">&#x25B2;&#x25BC;</span></th>
+    <th onclick="sortTable(7)">Service principal <span class="sort-arrow">&#x25B2;&#x25BC;</span></th>
+    <th onclick="sortTable(8)">Managed identity <span class="sort-arrow">&#x25B2;&#x25BC;</span></th>
+    <th onclick="sortTable(9)">Delegated Permissions <span class="sort-arrow">&#x25B2;&#x25BC;</span></th>
+    <th onclick="sortTable(10)">Application Permissions <span class="sort-arrow">&#x25B2;&#x25BC;</span></th>
 </tr>
 </thead>
 <tbody>
@@ -378,6 +667,10 @@ foreach ($row in $reportRows) {
     <td>$audienceHtml</td>
     <td>$($row.Created)</td>
     <td>$($row.LastActivity)</td>
+    <td>$($row.SignIns.interactiveUser)</td>
+    <td>$($row.SignIns.nonInteractiveUser)</td>
+    <td>$($row.SignIns.servicePrincipal)</td>
+    <td>$($row.SignIns.managedIdentity)</td>
     <td>$delHtml</td>
     <td>$appHtml</td>
 </tr>
@@ -389,7 +682,7 @@ $html += @"
 </tbody>
 </table>
 
-<footer>Data sourced from Microsoft Graph &bull; Report generated by Get-AppRegistrationReport.ps1</footer>
+<footer>Registrations and activity summary: Microsoft Graph &bull; Sign-ins: $sourceLabel &bull; Report generated by Get-AppRegistrationReport.ps1</footer>
 
 <script>
 // Live search / filter
