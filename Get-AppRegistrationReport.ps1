@@ -1,18 +1,27 @@
 <#
 .SYNOPSIS
-    Generates an HTML report of Azure AD App Registrations and their API permissions.
+    Generates an HTML report of Azure AD App Registrations and their Microsoft Graph permissions.
 
 .DESCRIPTION
     Connects to Microsoft Graph, retrieves all app registrations in the tenant,
-    resolves their delegated and application (role) permissions across all APIs
-    (Microsoft Graph, SharePoint, Exchange, custom APIs, etc.),
-    and outputs a styled HTML report.
+    resolves their delegated and application (role) Microsoft Graph permissions,
+    and outputs a styled HTML report with their last reported sign-in activity.
+
+    Last activity uses the Microsoft Graph beta reports/servicePrincipalSignInActivities
+    endpoint, matched by app (client) ID, across delegated and app-only client/resource
+    flows in the current tenant. It can include failed or incomplete sign-ins and is
+    not proof of successful authentication. Activity in other tenants is not included.
+    The preview API is subject to change and is not supported for production use.
+    See https://learn.microsoft.com/graph/api/resources/serviceprincipalsigninactivity?view=graph-rest-beta
+
+    Activity reporting requires Microsoft Entra ID P1 or P2 and consent for
+    AuditLog.Read.All (delegated or application, depending on authentication).
+    Delegated callers also need a supported role such as Reports Reader.
+    If activity retrieval fails, a warning is emitted and the column shows
+    "Unavailable". Missing timestamps show "No activity reported", not "Never used".
 
 .PARAMETER OutputPath
     Path for the generated HTML file. Defaults to AppRegistrationReport.html in the current directory.
-
-.PARAMETER CsvPath
-    Optional path for a CSV export of the report data. If omitted, no CSV is generated.
 
 .PARAMETER TenantId
     Optional tenant ID. If omitted, the interactive login determines the tenant.
@@ -55,16 +64,11 @@
 .EXAMPLE
     .\Get-AppRegistrationReport.ps1 -AuthMethod ManagedIdentity
     System-assigned managed identity on an Azure host.
-
-.EXAMPLE
-    .\Get-AppRegistrationReport.ps1 -CsvPath .\report.csv
-    Interactive login with an additional CSV export.
 #>
 
 [CmdletBinding()]
 param(
     [string]$OutputPath = (Join-Path $PSScriptRoot "AppRegistrationReport.html"),
-    [string]$CsvPath,
     [string]$TenantId,
     [ValidateSet("Interactive", "DeviceCode", "ClientSecret", "Certificate", "ManagedIdentity")]
     [string]$AuthMethod = "Interactive",
@@ -91,10 +95,10 @@ if ($TenantId) { $connectParams["TenantId"] = $TenantId }
 
 switch ($AuthMethod) {
     "Interactive" {
-        $connectParams["Scopes"] = @("Application.Read.All", "Directory.Read.All")
+        $connectParams["Scopes"] = @("Application.Read.All", "Directory.Read.All", "AuditLog.Read.All")
     }
     "DeviceCode" {
-        $connectParams["Scopes"]        = @("Application.Read.All", "Directory.Read.All")
+        $connectParams["Scopes"]        = @("Application.Read.All", "Directory.Read.All", "AuditLog.Read.All")
         $connectParams["UseDeviceCode"] = $true
         # WAM can interfere with DeviceCode token caching on Windows; disable it for this flow
         Set-MgGraphOption -DisableLoginByWAM $true
@@ -123,125 +127,113 @@ Write-Host "Connecting to Microsoft Graph ($AuthMethod)..." -ForegroundColor Cya
 Connect-MgGraph @connectParams -NoWelcome
 Write-Host "Connected." -ForegroundColor Green
 
-# ── 3. Retrieve all app registrations ─────────────────────────────────────
+# ── 3. Build a lookup table: Graph permission ID → friendly name + type ───
+Write-Host "Loading Microsoft Graph service principal permission catalogue..." -ForegroundColor Cyan
+
+# The well-known appId for Microsoft Graph
+$graphAppId = "00000003-0000-0000-c000-000000000000"
+$graphSp = Get-MgServicePrincipal -Filter "appId eq '$graphAppId'" -Property Id, AppRoles, Oauth2PermissionScopes
+
+$permissionLookup = @{}
+
+# Application permissions (appRoles)
+foreach ($role in $graphSp.AppRoles) {
+    $permissionLookup[$role.Id] = @{
+        Name = $role.Value
+        Type = "Application"
+        Description = $role.DisplayName
+    }
+}
+
+# Delegated permissions (oauth2PermissionScopes)
+foreach ($scope in $graphSp.Oauth2PermissionScopes) {
+    $permissionLookup[$scope.Id] = @{
+        Name  = $scope.Value
+        Type  = "Delegated"
+        Description = $scope.AdminConsentDisplayName
+    }
+}
+
+Write-Host "Loaded $($permissionLookup.Count) Graph permission definitions." -ForegroundColor Green
+
+# ── 4. Retrieve all app registrations ─────────────────────────────────────
 Write-Host "Retrieving app registrations..." -ForegroundColor Cyan
-$apps = Get-MgApplication -All -Property Id, AppId, DisplayName, RequiredResourceAccess, SignInAudience, CreatedDateTime, PasswordCredentials, KeyCredentials
+$apps = @(Get-MgApplication -All -Property Id, AppId, DisplayName, RequiredResourceAccess, SignInAudience, CreatedDateTime)
 
 Write-Host "Found $($apps.Count) app registrations." -ForegroundColor Green
 
-# ── 4. Build a permission lookup for all referenced resource APIs ──────────
-Write-Host "Discovering referenced API service principals..." -ForegroundColor Cyan
-
-# Collect all unique resource app IDs referenced by any app registration
-$resourceAppIds = $apps | ForEach-Object { $_.RequiredResourceAccess } |
-    ForEach-Object { $_.ResourceAppId } | Sort-Object -Unique
-
-# permissionLookup: permission GUID → { Name, Type, Api }
-$permissionLookup = @{}
-# apiNameLookup: resourceAppId → display name
-$apiNameLookup = @{}
-
-foreach ($resAppId in $resourceAppIds) {
-    $sp = Get-MgServicePrincipal -Filter "appId eq '$resAppId'" -Property DisplayName, AppRoles, Oauth2PermissionScopes -ErrorAction SilentlyContinue
-    if (-not $sp) {
-        $apiNameLookup[$resAppId] = $resAppId  # fallback to raw ID
-        continue
+Write-Host "Retrieving last sign-in activity..." -ForegroundColor Cyan
+$lastActivityByAppId = @{}
+$activityAvailable = $true
+$activityUri = "https://graph.microsoft.com/beta/reports/servicePrincipalSignInActivities"
+while ($activityUri) {
+    try {
+        $activityPage = Invoke-MgGraphRequest -Method GET -Uri $activityUri -OutputType Hashtable
+    } catch {
+        Write-Warning "Last activity could not be retrieved. Check AuditLog.Read.All consent, the caller's reporting role, and Entra ID P1/P2 licensing. All last activity values will be Unavailable. $($_.Exception.Message)"
+        $activityAvailable = $false
+        $lastActivityByAppId.Clear()
+        break
     }
-    $apiName = $sp.DisplayName
-    $apiNameLookup[$resAppId] = $apiName
 
-    foreach ($role in $sp.AppRoles) {
-        $permissionLookup[$role.Id] = @{
-            Name = $role.Value
-            Type = "Application"
-            Api  = $apiName
+    foreach ($activity in $activityPage["value"]) {
+        $lastSignIn = $activity["lastSignInActivity"]
+        if ($activity["appId"] -and $lastSignIn -and $lastSignIn["lastSignInDateTime"]) {
+            $lastActivityByAppId[$activity["appId"]] = ([DateTimeOffset]$lastSignIn["lastSignInDateTime"]).UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss 'UTC'")
         }
     }
-    foreach ($scope in $sp.Oauth2PermissionScopes) {
-        $permissionLookup[$scope.Id] = @{
-            Name = $scope.Value
-            Type = "Delegated"
-            Api  = $apiName
-        }
-    }
+    $activityUri = $activityPage["@odata.nextLink"]
 }
 
-Write-Host "Loaded permissions for $($resourceAppIds.Count) API(s): $($apiNameLookup.Values -join ', ')" -ForegroundColor Green
-
-# ── 5. Retrieve federated identity credentials for each app ──────────────
-Write-Host "Retrieving federated identity credentials..." -ForegroundColor Cyan
-$federatedCredsMap = @{}
-foreach ($app in $apps) {
-    $fedCreds = Get-MgApplicationFederatedIdentityCredential -ApplicationId $app.Id -ErrorAction SilentlyContinue
-    if ($fedCreds) {
-        $federatedCredsMap[$app.Id] = $fedCreds
-    }
-}
-Write-Host "Done." -ForegroundColor Green
-
-# ── 6. Build report data ──────────────────────────────────────────────────
+# ── 5. Build report data ──────────────────────────────────────────────────
 $reportRows = [System.Collections.Generic.List[PSObject]]::new()
 
 foreach ($app in $apps) {
+    # Filter to Microsoft Graph resource access entries only
+    $graphAccess = $app.RequiredResourceAccess | Where-Object { $_.ResourceAppId -eq $graphAppId }
+
     $delegated    = [System.Collections.Generic.List[string]]::new()
     $appRoles     = [System.Collections.Generic.List[string]]::new()
 
-    foreach ($resource in $app.RequiredResourceAccess) {
-        $apiName = if ($apiNameLookup.ContainsKey($resource.ResourceAppId)) {
-            $apiNameLookup[$resource.ResourceAppId]
-        } else {
-            $resource.ResourceAppId
-        }
+    foreach ($resource in $graphAccess) {
         foreach ($access in $resource.ResourceAccess) {
             $id = $access.Id
             if ($permissionLookup.ContainsKey($id)) {
                 $entry = $permissionLookup[$id]
-                $label = "$($entry.Api) / $($entry.Name)"
                 if ($entry.Type -eq "Delegated") {
-                    $delegated.Add($label)
+                    $delegated.Add($entry.Name)
                 } else {
-                    $appRoles.Add($label)
+                    $appRoles.Add($entry.Name)
                 }
             } else {
-                $label = "$apiName / Unknown ($id)"
+                # Fallback: show the raw ID when the catalogue doesn't contain it
                 if ($access.Type -eq "Scope") {
-                    $delegated.Add($label)
+                    $delegated.Add("Unknown ($id)")
                 } else {
-                    $appRoles.Add($label)
+                    $appRoles.Add("Unknown ($id)")
                 }
             }
         }
     }
-
-    $now = [datetime]::UtcNow
-    $hasActiveSecret   = [bool]($app.PasswordCredentials | Where-Object { $null -eq $_.EndDateTime -or $_.EndDateTime -gt $now })
-    $hasActiveCert     = [bool]($app.KeyCredentials      | Where-Object { $null -eq $_.EndDateTime -or $_.EndDateTime -gt $now })
-    $hasActiveFederated = $federatedCredsMap.ContainsKey($app.Id)
-
-    $activeCredTypes = [System.Collections.Generic.List[string]]::new()
-    if ($hasActiveSecret)    { $activeCredTypes.Add("Secret") }
-    if ($hasActiveCert)      { $activeCredTypes.Add("Certificate") }
-    if ($hasActiveFederated) { $activeCredTypes.Add("Federated") }
 
     $reportRows.Add([PSCustomObject]@{
         DisplayName        = $app.DisplayName
         AppId              = $app.AppId
         SignInAudience     = $app.SignInAudience
         Created            = if ($app.CreatedDateTime) { $app.CreatedDateTime.ToString("yyyy-MM-dd") } else { "N/A" }
+        LastActivity       = if (-not $activityAvailable) { "Unavailable" } elseif ($lastActivityByAppId.ContainsKey($app.AppId)) { $lastActivityByAppId[$app.AppId] } else { "No activity reported" }
         DelegatedPerms     = ($delegated | Sort-Object) -join ", "
         ApplicationPerms   = ($appRoles  | Sort-Object) -join ", "
         DelegatedCount     = $delegated.Count
         ApplicationCount   = $appRoles.Count
-        HasActiveCreds     = $activeCredTypes.Count -gt 0
-        ActiveCredTypes    = $activeCredTypes -join ", "
     })
 }
 
-$reportRows = $reportRows | Sort-Object DisplayName
+$reportRows = @($reportRows | Sort-Object DisplayName)
 
-# ── 7. Generate HTML ──────────────────────────────────────────────────────
+# ── 6. Generate HTML ──────────────────────────────────────────────────────
 $totalApps       = $reportRows.Count
-$appsWithAppPerms = ($reportRows | Where-Object { $_.ApplicationCount -gt 0 }).Count
+$appsWithAppPerms = @($reportRows | Where-Object { $_.ApplicationCount -gt 0 }).Count
 $timestamp        = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
 
 $html = @"
@@ -250,7 +242,7 @@ $html = @"
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>App Registration &ndash; API Permissions Report</title>
+<title>App Registration &ndash; Graph Permissions Report</title>
 <style>
     :root {
         --bg: #f4f6f9;
@@ -310,9 +302,6 @@ $html = @"
     .perm-delegated { background: #e6f7ee; color: #1a7f37; }
     .perm-application { background: var(--danger-light); color: var(--danger); }
     .perm-none { color: #999; font-style: italic; }
-    .cred-true  { color: #1a7f37; font-weight: 600; }
-    .cred-false { color: #999; font-style: italic; }
-    .cred-types { font-size: 0.78rem; color: var(--text-light); }
     .badge {
         display: inline-block; padding: 1px 7px; border-radius: 10px;
         font-size: 0.75rem; font-weight: 600; margin-left: 6px;
@@ -324,8 +313,11 @@ $html = @"
 </head>
 <body>
 
-<h1>&#x1F4CB; App Registration &ndash; API Permissions Report</h1>
+<h1>&#x1F4CB; App Registration &ndash; Graph Permissions Report</h1>
 <p class="subtitle">Generated $timestamp</p>
+<p class="subtitle">Last activity (UTC): latest sign-in activity reported in this tenant across delegated and app-only client/resource flows.
+Uses a Microsoft Graph beta API; may include failed or incomplete sign-ins, not just successful authentication.
+No activity reported does not mean never used. Unavailable means activity could not be retrieved.</p>
 
 <div class="summary">
     <div class="card"><div class="number">$totalApps</div><div class="label">Total App Registrations</div></div>
@@ -343,7 +335,7 @@ $html = @"
     <th onclick="sortTable(1)">App (Client) ID <span class="sort-arrow">&#x25B2;&#x25BC;</span></th>
     <th onclick="sortTable(2)">Audience <span class="sort-arrow">&#x25B2;&#x25BC;</span></th>
     <th onclick="sortTable(3)">Created <span class="sort-arrow">&#x25B2;&#x25BC;</span></th>
-    <th onclick="sortTable(4)">Active Credentials <span class="sort-arrow">&#x25B2;&#x25BC;</span></th>
+    <th onclick="sortTable(4)">Last Activity (UTC) <span class="sort-arrow">&#x25B2;&#x25BC;</span></th>
     <th onclick="sortTable(5)">Delegated Permissions <span class="sort-arrow">&#x25B2;&#x25BC;</span></th>
     <th onclick="sortTable(6)">Application Permissions <span class="sort-arrow">&#x25B2;&#x25BC;</span></th>
 </tr>
@@ -378,13 +370,6 @@ foreach ($row in $reportRows) {
     if ($row.DelegatedCount -gt 0)   { $badges += "<span class='badge badge-del'>$($row.DelegatedCount) delegated</span>" }
     if ($row.ApplicationCount -gt 0) { $badges += "<span class='badge badge-app'>$($row.ApplicationCount) application</span>" }
 
-    if ($row.HasActiveCreds) {
-        $typesHtml = [System.Net.WebUtility]::HtmlEncode($row.ActiveCredTypes)
-        $credHtml = "<span class='cred-true'>True</span><br/><span class='cred-types'>($typesHtml)</span>"
-    } else {
-        $credHtml = "<span class='cred-false'>False</span>"
-    }
-
     $html += @"
 
 <tr>
@@ -392,7 +377,7 @@ foreach ($row in $reportRows) {
     <td style="font-family:monospace;font-size:0.8rem;">$appIdHtml</td>
     <td>$audienceHtml</td>
     <td>$($row.Created)</td>
-    <td>$credHtml</td>
+    <td>$($row.LastActivity)</td>
     <td>$delHtml</td>
     <td>$appHtml</td>
 </tr>
@@ -434,20 +419,11 @@ function sortTable(col) {
 </html>
 "@
 
-# ── 8. Write report ───────────────────────────────────────────────────────
+# ── 7. Write report ───────────────────────────────────────────────────────
 $html | Out-File -FilePath $OutputPath -Encoding utf8
-Write-Host "`nHTML report saved to: $OutputPath" -ForegroundColor Green
+Write-Host "`nReport saved to: $OutputPath" -ForegroundColor Green
 Write-Host "Open it in a browser to view." -ForegroundColor Cyan
 
-if ($CsvPath) {
-    $reportRows | Select-Object DisplayName, AppId, SignInAudience, Created,
-        HasActiveCreds, ActiveCredTypes,
-        DelegatedCount, DelegatedPerms,
-        ApplicationCount, ApplicationPerms |
-        Export-Csv -Path $CsvPath -NoTypeInformation -Encoding utf8
-    Write-Host "CSV report saved to: $CsvPath" -ForegroundColor Green
-}
-
-# ── 9. Disconnect ─────────────────────────────────────────────────────────
+# ── 8. Disconnect ─────────────────────────────────────────────────────────
 Disconnect-MgGraph | Out-Null
 Write-Host "Disconnected from Microsoft Graph." -ForegroundColor Gray
